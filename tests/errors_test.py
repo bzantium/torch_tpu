@@ -23273,6 +23273,144 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       torch.ops.aten._scaled_grouped_mm_v2.out(*inputs.values(), out=out)
 
+  def test_median_errors(self):
+    inp = torch.ones(3, 4, device=et.device(), dtype=torch.float32)
+    values = torch.empty(3, device=et.device(), dtype=torch.float32)
+    indices = torch.empty(3, device=et.device(), dtype=torch.int64)
+
+    with self.subTest("dim_out_of_range"):
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""median(): expected dimension to be in range [-2, 1], got 2""",
+          gpu="""Dimension out of range (expected to be in range of [-2, 1], but got 2)""",
+      ):
+        torch.median(inp, dim=2)
+
+    with self.subTest("scalar_dim_out_of_range"):
+      scalar = torch.tensor(1.0, device=et.device(), dtype=torch.float32)
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""median(): expected dimension to be either 0 or -1 for a shape with 0 dimensions, got 1""",
+          gpu="""Dimension out of range (expected to be in range of [-1, 0], but got 1)""",
+      ):
+        torch.median(scalar, dim=1)
+
+    with self.subTest("zero_size_reduction_dim"):
+      empty_dim = torch.empty(3, 0, 4, device=et.device(), dtype=torch.float32)
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""median(): expected reduction dim 1 to have non-zero size, got 0""",
+          gpu="""median(): Expected reduction dim 1 to have non-zero size.""",
+      ):
+        torch.median(empty_dim, dim=1)
+
+    with self.subTest("self_wrong_device"):
+      cpu_inp = torch.ones(3, 4, device="cpu", dtype=torch.float32)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""median(): expected tensor to be on tpu, got cpu""",
+          gpu=re.compile(
+              r"Expected all tensors to be on the same device, but got"
+              r" self is on cpu, different from other tensors on cuda:\d+"
+              r" \(when checking argument in method"
+              r" wrapper_CUDA_dim_values_median_out\)"
+          ),
+      ):
+        torch.median(cpu_inp, dim=1, out=(values, indices))
+
+    with self.subTest("values_wrong_device"):
+      cpu_values = torch.empty(3, device="cpu", dtype=torch.float32)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""median(): expected values tensor to be on tpu, got cpu""",
+          gpu=re.compile(
+              r"Expected all tensors to be on the same device, but got indices"
+              r" is on cuda:\d+, different from other tensors on cpu \(when"
+              r" checking argument in method"
+              r" wrapper_CUDA_dim_values_median_out\)"
+          ),
+      ):
+        torch.median(inp, dim=1, out=(cpu_values, indices))
+
+    with self.subTest("indices_wrong_device"):
+      cpu_indices = torch.empty(3, device="cpu", dtype=torch.int64)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""median(): expected indices tensor to be on tpu, got cpu""",
+          gpu=re.compile(
+              r"Expected all tensors to be on the same device, but got indices"
+              r" is on cpu, different from other tensors on cuda:\d+ \(when"
+              r" checking argument in method"
+              r" wrapper_CUDA_dim_values_median_out\)"
+          ),
+      ):
+        torch.median(inp, dim=1, out=(values, cpu_indices))
+
+    with self.subTest("values_dtype_mismatch"):
+      bad_values = torch.empty(3, device=et.device(), dtype=torch.float64)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""median(): expected the output dtype to be float32, got float64""",
+          gpu="""Expected tensor for 'values' to have the same type as tensor for argument #2 'self'; but type torch.cuda.DoubleTensor does not equal torch.cuda.FloatTensor (while checking arguments for median)""",
+      ):
+        torch.median(inp, dim=1, out=(bad_values, indices))
+
+    with self.subTest("indices_dtype_mismatch"):
+      bad_indices = torch.empty(3, device=et.device(), dtype=torch.int32)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""median(): expected the output dtype to be int64, got int32""",
+          gpu="""Expected tensor for argument #1 'indices' to have scalar type Long; but got torch.cuda.IntTensor instead (while checking arguments for median)""",
+      ):
+        torch.median(inp, dim=1, out=(values, bad_indices))
+
+    for dtype, tpu_dtype, gpu_dtype in (
+        (torch.bool, "bool", "Bool"),
+        (torch.complex64, "complex64", "ComplexFloat"),
+        (torch.complex128, "complex128", "ComplexDouble"),
+        (torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+        (torch.uint16, "uint16", "UInt16"),
+        (torch.uint32, "uint32", "UInt32"),
+        (torch.uint64, "uint64", "UInt64"),
+    ):
+      with self.subTest(f"unsupported_dtype_dim_{tpu_dtype}"):
+        bad_inp = torch.ones(3, 4, device=et.device()).to(dtype)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""median(): not implemented for {tpu_dtype}""",
+            gpu=f""""median_out_impl" not implemented for '{gpu_dtype}'""",
+        ):
+          torch.median(bad_inp, dim=1)
+
+    for dtype, tpu_dtype in (
+        (torch.complex64, "complex64"),
+        (torch.complex128, "complex128"),
+    ):
+      with self.subTest(f"complex_input_unary_{tpu_dtype}"):
+        complex_inp = torch.ones(3, 4, device=et.device(), dtype=dtype)
+        err_type = TypeError if et.is_on_gpu() else NotImplementedError
+        with et.assert_raises_message(
+            err_type,
+            tpu=f"""median(): not implemented for {tpu_dtype}""",
+            gpu="""Sort does not support complex dtypes""",
+        ):
+          torch.median(complex_inp)
+
+    for dtype, tpu_dtype, gpu_dtype in (
+        (torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+        (torch.uint16, "uint16", "UInt16"),
+        (torch.uint32, "uint32", "UInt32"),
+        (torch.uint64, "uint64", "UInt64"),
+    ):
+      with self.subTest(f"unsupported_dtype_unary_{tpu_dtype}"):
+        bad_inp = torch.ones(3, 4, device=et.device()).to(dtype)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu=f"""median(): not implemented for {tpu_dtype}""",
+            gpu=f""""sortKeyValueInplace" not implemented for '{gpu_dtype}'""",
+        ):
+          torch.median(bad_inp)
+
 
 class InputPreprocessingErrorTest(et.ErrorTestBase):
 

@@ -20,6 +20,7 @@
 #include <memory>
 #include <utility>
 
+#include "absl/algorithm/container.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/absl_check.h"
 #include "absl/types/span.h"
@@ -83,6 +84,18 @@ mlir::MlirOp BuildKeepDimsShlo(mlir::MlirOp reduction_input,
   mlir::stablehlo::Dimensions output_dims = std::move(*input_dims);
   for (int64_t dim : dims) {
     output_dims[dim] = {1};
+  }
+  // StableHLO `reshape` results may have at most one bounded dimension; emit
+  // `dynamic_reshape` with runtime sizes when multiple bounded dimensions
+  // remain.
+  const int64_t num_bounded_output_dims = absl::c_count_if(
+      output_dims, [](const mlir::stablehlo::DimensionInfo& dim) {
+        return dim.boundOp.has_value();
+      });
+  if (num_bounded_output_dims > 1) {
+    return DynamicReshapeWithRuntimeSizes(
+        reduction_output, output_dims,
+        GetRuntimeSizes(reduction_output.getBuilder(), output_dims));
   }
   mlir::Type output_element_type =
       GetTensorTypeOrDie(reduction_output).getElementType();
