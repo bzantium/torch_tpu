@@ -23,6 +23,7 @@ import os
 import pathlib
 import plistlib
 import re
+import sys
 import tempfile
 import types
 from typing import Any
@@ -2678,6 +2679,57 @@ class CoupledDimDiscoveryTest(seed_test_utils.RepeatableTest):
           mode=dynamism_test_utils.DynamismMode.EAGER,
           op_func=untraceable_op,
       )
+
+  @parameterized.named_parameters(
+      ("in_tree_google3", None, True),
+      ("oss_0_0_50", "0.0.50", False),
+      ("oss_0_0_53_1", "0.0.53.1", False),
+      ("oss_0_0_54", "0.0.54", True),
+      ("oss_0_0_55", "0.0.55", True),
+  )
+  def test_supports_1byte_multi_dim_layout_by_libtpu_version(
+      self,
+      version: str | None,
+      expected: bool,
+  ):
+    fake_libtpu = (
+        None if version is None else types.SimpleNamespace(__version__=version)
+    )
+    with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+      self.assertEqual(
+          dynamism_test_utils.supports_1byte_multi_dim_layout(), expected
+      )
+
+  @parameterized.named_parameters(
+      ("in_tree_google3", None, False),
+      ("oss_0_0_53_1", "0.0.53.1", True),
+      ("oss_0_0_54", "0.0.54", False),
+  )
+  def test_verify_op_supports_dynamism_gates_1byte_deny_list_on_libtpu_version(
+      self,
+      version: str | None,
+      expect_denied: bool,
+  ):
+    fake_libtpu = (
+        None if version is None else types.SimpleNamespace(__version__=version)
+    )
+    for op_name, mode in (
+        ("abs", dynamism_test_utils.COMPILE),
+        ("isnan", dynamism_test_utils.COMPILE),
+        ("clamp", dynamism_test_utils.COMPILE_GRAD),
+    ):
+      with self.subTest(op_name=op_name, mode=mode):
+        with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+          skip = dynamism_test_utils.verify_op_supports_dynamism(
+              op_testing._get_op(op_name), mode=mode
+          )
+        if expect_denied:
+          self.assertIsNotNone(skip)
+          self.assertEqual(
+              skip.category, dynamism_test_utils.SkipCategory.DENY_LISTED
+          )
+        else:
+          self.assertIsNone(skip)
 
 
 if __name__ == "__main__":
