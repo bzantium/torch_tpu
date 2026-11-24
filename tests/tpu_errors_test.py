@@ -42,7 +42,8 @@ import contextlib
 import os
 import re
 import tempfile
-from typing import Any, TypeAlias
+import types
+from typing import Any, Final, TypeAlias
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -4000,6 +4001,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected row_pointers to be a 1D tensor, got a 2D tensor of shape [1, 2]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers_2d, indices, operand, 8)
@@ -4012,6 +4014,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected indices to be a 1D tensor, got a 2D tensor of shape [1, 8]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices_2d, operand, 8)
@@ -4024,6 +4027,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected operand to be a 2D tensor, got a 1D tensor of shape [10]""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices, operand_1d, 8)
@@ -4036,6 +4040,7 @@ module {
 
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_gather(): " prefix because the device is "meta".
         tpu="""expected indices length to match the maximum number of non-zeroes, i.e. row_pointers length * maximum number of non-zeroes per row (2 * 8 = 16), got 7""",
     ):
       torch.tpu.ops.sparse_gather(row_pointers, indices_wrong_len, operand, 8)
@@ -4045,6 +4050,7 @@ module {
     row_pointers_2d = torch.tensor([[0, 8]], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected row_pointers to be a 1D tensor, got a 2D tensor of shape [1, 2]""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers_2d, 2048, 256)
@@ -4056,6 +4062,7 @@ module {
     )
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected row_pointers dtype to be int32, got float32""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers_float, 2048, 256)
@@ -4065,6 +4072,7 @@ module {
     row_pointers = torch.tensor([0, 8], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected max_non_zeroes to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers, 0, 256)
@@ -4074,6 +4082,7 @@ module {
     row_pointers = torch.tensor([0, 8], dtype=torch.int32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_iota(): " prefix because the device is "meta".
         tpu="""expected max_non_zeroes_per_row to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_iota(row_pointers, 2048, 0)
@@ -4085,6 +4094,7 @@ module {
     stacked_1d = torch.empty(64, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected stacked_activations to be a 2D tensor, got a 1D tensor of shape [64]""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4098,6 +4108,7 @@ module {
     stacked_int = torch.empty(64, 32, device="meta", dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected stacked_activations to have float32 dtype, got int32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4111,7 +4122,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected at least one feature, but per_feature_batch_sizes is empty""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected at least one feature in per_feature_batch_sizes, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(stacked_2d, [], [])
 
@@ -4124,6 +4136,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_batch_sizes and per_feature_dims to have the same size, got 1 and 2""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4139,6 +4152,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_batch_sizes[1] to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4152,6 +4166,7 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
         tpu="""expected per_feature_dims[0] to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
@@ -4167,7 +4182,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected stacked_activations dim 0 (64) to match total stacked batch size (48)""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected stacked_activations dim 0 to match total stacked batch size (48), got 64""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
           stacked_2d, [32, 16], [16, 32]
@@ -4182,7 +4198,8 @@ module {
     stacked_2d = torch.empty(64, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected per_feature_dims[1] (48) to be at most stacked_embedding_dim (32)""",
+        # No "sparse_dense_matmul_activation_unstack(): " prefix because the device is "meta".
+        tpu="""expected per_feature_dims[1] to be at most stacked_embedding_dim (32), got 48""",
     ):
       torch.tpu.ops.sparse_dense_matmul_activation_unstack(
           stacked_2d, [32, 32], [16, 48]
@@ -4193,6 +4210,7 @@ module {
     g_1d = torch.empty(32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected unstacked_gradients[0] to be a 2D tensor, got a 1D tensor of shape [32]""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g_1d], 32, 32)
@@ -4203,6 +4221,7 @@ module {
     g2_int = torch.empty(32, 32, device="meta", dtype=torch.int32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected unstacked_gradients[1] to have float32 dtype, got int32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2_int], 64, 32)
@@ -4213,6 +4232,7 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected stacked_batch_size to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 0, 32)
@@ -4225,6 +4245,7 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
         tpu="""expected stacked_feature_dim to be positive, got 0""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 64, 0)
@@ -4235,7 +4256,8 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected sum of unstacked gradient batch sizes (64) to match stacked_batch_size (60)""",
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
+        tpu="""expected sum of unstacked gradient batch sizes to match stacked_batch_size (60), got 64""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 60, 32)
 
@@ -4245,7 +4267,8 @@ module {
     g2 = torch.empty(32, 32, device="meta", dtype=torch.float32)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected unstacked_gradients[1] dim 1 (32) to be at most stacked_feature_dim (24)""",
+        # No "sparse_dense_matmul_gradient_stack(): " prefix because the device is "meta".
+        tpu="""expected unstacked_gradients[1] dim 1 to be at most stacked_feature_dim (24), got 32""",
     ):
       torch.tpu.ops.sparse_dense_matmul_gradient_stack([g1, g2], 64, 24)
 
@@ -5332,6 +5355,7 @@ module {
     embedding_table = torch.empty(16, dtype=torch.float32, device="meta")
     with et.assert_raises_message(
         RuntimeError,
+        # No "_sparse_dense_matmul(): " prefix because the device is "meta".
         tpu="""expected embedding_table to be a 2D tensor, got a 1D tensor of shape [16]""",
     ):
       torch.ops.tpu._sparse_dense_matmul(
@@ -7033,7 +7057,7 @@ class ProfilerErrorsTest(et.TpuOnlyErrorTestBase):
     )
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected the config item to be in the 'key:value' format, got 'invalid_option_missing_colon'""",
+        tpu="""configure(): expected the config item to be in the 'key:value' format, got 'invalid_option_missing_colon'""",
     ):
       with torch.profiler.profile(
           activities=activities, experimental_config=bad_config
@@ -7191,36 +7215,37 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
           testcase_name="non_int_tracer_level",
           custom_config="host_tracer_level:abc",
           expected_msg=(
-              "expected the value of parameter host_tracer_level to be an"
-              " integer, got 'abc'"
+              "configure(): expected the value of parameter host_tracer_level"
+              " to be an integer, got 'abc'"
           ),
       ),
       dict(
           testcase_name="invalid_escape_sequence",
           custom_config='foo:"\\a"',
           expected_msg=(
-              r"invalid escape sequence: \a (only \\ and \" are supported)"
+              r"configure(): invalid escape sequence: \a (only \\ and \" are"
+              r" supported)"
           ),
       ),
       dict(
           testcase_name="trailing_backslash",
           custom_config='foo:"abc\\"',
-          expected_msg="trailing backslash in string",
+          expected_msg="configure(): trailing backslash in string",
       ),
       dict(
           testcase_name="invalid_advanced_option",
           custom_config="foo:bar",
           expected_msg=(
-              "expected the advanced option 'foo' to be a quoted string,"
-              " Boolean (true/false), or integer, got 'bar'"
+              "configure(): expected the advanced option 'foo' to be a quoted"
+              " string, Boolean (true/false), or integer, got 'bar'"
           ),
       ),
       dict(
           testcase_name="non_ascii_config",
           custom_config="foo:ü",
           expected_msg=(
-              "expected custom_config to contain only ASCII characters, got"
-              " 'foo:ü' where 'ü' is not ASCII"
+              "configure(): expected custom_config to contain only ASCII"
+              " characters, got 'foo:ü' where 'ü' is not ASCII"
           ),
       ),
   )
@@ -7346,6 +7371,83 @@ class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
       dynamism.mark_dynamic(x, dynamic_dim, 2, 8)
       with et.assert_raises_message(RuntimeError, tpu=expected_msg):
         (x.reshape(*target_shape) + 1.0).cpu()
+
+
+def _trigger_discovery_in_fresh_process(
+    local_rank: int, env_overrides: Mapping[str, str | None]
+) -> None:
+  """Worker that configures distributed env vars and initializes the TPU."""
+  del local_rank  # Unused.
+  for key, val in env_overrides.items():
+    if val is None:
+      os.environ.pop(key, None)
+    else:
+      os.environ[key] = val
+  torch.ones(1, device="tpu")
+
+
+class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests distributed worker discovery environment validation errors."""
+
+  _BASE_ENV: Final[Mapping[str, str | None]] = types.MappingProxyType({
+      "RANK": "0",
+      "LOCAL_RANK": "0",
+      "WORLD_SIZE": "2",
+      "MASTER_ADDR": "localhost",
+      "MASTER_PORT": "12345",
+      "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:54321,localhost:54322",
+      "TORCH_TPU_TOPOLOGY": "1x1x1",
+  })
+
+  def _assert_discovery_error(
+      self, overrides: Mapping[str, str | None], expected_msg: str
+  ) -> None:
+    env_overrides = dict(self._BASE_ENV)
+    env_overrides.update(overrides)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r".*" + re.escape(expected_msg) + r".*", re.DOTALL),
+    ):
+      try:
+        mp.spawn(
+            _trigger_discovery_in_fresh_process,
+            args=(env_overrides,),
+            nprocs=1,
+            join=True,
+        )
+      except mp.ProcessRaisedException as e:
+        raise RuntimeError(str(e)) from e
+
+  @parameterized.named_parameters(
+      (
+          "missing_required_distributed_env_vars",
+          {
+              "TORCH_TPU_SLICEBUILDER_ADDRESSES": None,
+              "TORCH_TPU_TOPOLOGY": None,
+          },
+          """missing or invalid required environment variables for distributed training: TORCH_TPU_SLICEBUILDER_ADDRESSES, TORCH_TPU_TOPOLOGY; please call torch.tpu.distributed.set_tpu_launch_env() before spawning workers or export eval "$(python3 -m torch.tpu.distributed)" before launching""",
+      ),
+      (
+          "empty_slicebuilder_addresses",
+          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": ""},
+          """the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable must not be empty""",
+      ),
+      (
+          "negative_rank",
+          {"RANK": "-1"},
+          """expected environment variable RANK to be >= 0, got -1""",
+      ),
+      (
+          "invalid_slicebuilder_address_format",
+          {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "invalid_address"},
+          """expected the TORCH_TPU_SLICEBUILDER_ADDRESSES environment variable to be in the '<host>:<port>' format for rank 0, got 'invalid_address'""",
+      ),
+  )
+  @et.why_tpu_only("Slicebuilder distributed worker discovery is TPU-specific.")
+  def test_discovery_error(
+      self, overrides: Mapping[str, str | None], expected_msg: str
+  ):
+    self._assert_discovery_error(overrides, expected_msg)
 
 
 if __name__ == "__main__":
