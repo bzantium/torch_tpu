@@ -611,7 +611,8 @@ def run_async_work_wait_timeout() -> None:
     work = dist.all_reduce(x, op=dist.ReduceOp.SUM, async_op=True)
     try:
       with et.assert_raises_message(
-          RuntimeError, tpu="""timed out waiting for collective after 10 ms"""
+          RuntimeError,
+          tpu="""wait(): timed out waiting for collective after 10 ms""",
       ):
         work.wait(datetime.timedelta(milliseconds=10))
     finally:
@@ -651,7 +652,8 @@ def run_async_work_tracks_collective_with_overwritten_result(
     if rank == 0:
       try:
         with et.assert_raises_message(
-            RuntimeError, tpu="""timed out waiting for collective after 10 ms"""
+            RuntimeError,
+            tpu="""wait(): timed out waiting for collective after 10 ms""",
         ):
           work.wait(datetime.timedelta(milliseconds=10))
         completed_before_peers = work.is_completed()
@@ -685,14 +687,22 @@ def run_async_work_reports_failure() -> None:
     assert work.is_completed(), "failed Work did not report is_completed()"
     assert not work.is_success(), "failed Work reported is_success()"
     if _WORK_EXCEPTION_IS_BOUND:
-      assert work.exception() is not None
+      exc = work.exception()
+      assert isinstance(exc, torch.OutOfMemoryError), type(exc)
+      assert (
+          "the TPU ran out of memory while allocating tensor float32[4]" in str(
+              exc
+          )
+      ), str(
+          exc
+      )
     with et.assert_raises_message(
-        RuntimeError,
+        torch.OutOfMemoryError,
         tpu="""the TPU ran out of memory while allocating tensor float32[4]""",
     ):
       work.wait()
   with et.assert_raises_message(
-      RuntimeError,
+      torch.OutOfMemoryError,
       tpu="""the TPU ran out of memory while allocating tensor float32[4]""",
   ):
     work.wait()
@@ -724,7 +734,7 @@ def run_async_work_queried_during_fx_trace() -> None:
       completed_in_trace = work.is_completed()
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""cannot materialize tensors during an FX trace.
+          tpu="""wait(): cannot materialize tensors during an FX trace.
 Data-dependent ops must have graph breaks inserted in the FX graph before tracing""",
       ):
         work.wait(datetime.timedelta(seconds=1))
@@ -749,18 +759,24 @@ def run_async_work_reports_failure_of_its_stream() -> None:
       # No tensor holds the collective's result now: the Work tracks the stream.
       t.add_(1.0)
       with et.assert_raises_message(
-          RuntimeError,
+          torch.OutOfMemoryError,
           tpu="""the TPU ran out of memory while allocating tensor float32[1024, 1024, 1024, 1024, 1024]""",
       ):
         work.wait(datetime.timedelta(seconds=60))
       assert work.is_completed(), "failed Work did not report is_completed()"
       assert not work.is_success(), "failed Work reported is_success()"
       if _WORK_EXCEPTION_IS_BOUND:
-        assert work.exception() is not None
+        exc = work.exception()
+        assert isinstance(exc, torch.OutOfMemoryError), type(exc)
+        assert (
+            "the TPU ran out of memory while allocating tensor"
+            " float32[1024, 1024, 1024, 1024, 1024]"
+            in str(exc)
+        ), str(exc)
       barrier_work = dist.barrier(async_op=True)
       barrier_work.result()[0].zero_()
       with et.assert_raises_message(
-          RuntimeError,
+          torch.OutOfMemoryError,
           tpu="""the TPU ran out of memory while allocating tensor float32[1024, 1024, 1024, 1024, 1024]""",
       ):
         barrier_work.wait()
@@ -1611,7 +1627,7 @@ class CollectiveErrorsTest(
     non_contig_tpu = torch.ones((4, 4), dtype=torch.float32, device="tpu").t()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected window tensor to be contiguous, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+        tpu="""tensor_register(): expected window tensor to be contiguous, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
     ):
       dist._new_window(non_contig_tpu)
 
@@ -1621,7 +1637,7 @@ class CollectiveErrorsTest(
     win_host = dist._new_window(host_pool)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected source TPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+        tpu="""put(): expected source TPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
     ):
       win_host.put(
           non_contig_tpu,
@@ -1633,7 +1649,7 @@ class CollectiveErrorsTest(
     tpu_src = torch.ones((8,), dtype=torch.float32, device="tpu")
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
+        tpu="""put(): expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
     ):
       win_host.put(
           tpu_src, dst_rank=rank, target_offset_nelems=16, async_op=False
@@ -1641,7 +1657,7 @@ class CollectiveErrorsTest(
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target offset to be >= 0, got -1""",
+        tpu="""put(): expected target offset to be >= 0, got -1""",
     ):
       win_host.put(
           tpu_src, dst_rank=rank, target_offset_nelems=-1, async_op=False
@@ -1650,7 +1666,7 @@ class CollectiveErrorsTest(
     with et.assert_raises_message(
         RuntimeError,
         tpu=re.compile(
-            r"""target byte offset overflowed for offset 4611686018427387904 elements and element size 4 bytes: .*"""
+            r"""put\(\): target byte offset overflowed for offset 4611686018427387904 elements and element size 4 bytes: .*"""
         ),
     ):
       win_host.put(
@@ -1663,7 +1679,7 @@ class CollectiveErrorsTest(
     with et.assert_raises_message(
         RuntimeError,
         tpu=re.compile(
-            r"""target end byte offset overflowed for offset 9223372036854775804 bytes and size 32 bytes: .*"""
+            r"""put\(\): target end byte offset overflowed for offset 9223372036854775804 bytes and size 32 bytes: .*"""
         ),
     ):
       win_host.put(
@@ -1678,7 +1694,7 @@ class CollectiveErrorsTest(
     non_contig_cpu = torch.ones((4, 4), dtype=torch.float32, device="cpu").t()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected source CPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
+        tpu="""put(): expected source CPU tensor to be contiguous for zero-copy DMA, got non-contiguous tensor with shape [4, 4] and strides [1, 4]""",
     ):
       win_tpu.put(
           non_contig_cpu,
@@ -1690,7 +1706,7 @@ class CollectiveErrorsTest(
     cpu_src = torch.ones((8,), dtype=torch.float32, device="cpu")
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
+        tpu="""put(): expected target offset (64 bytes) + size (32 bytes) to be <= registered window buffer size (64 bytes), got 96 bytes""",
     ):
       win_tpu.put(
           cpu_src, dst_rank=rank, target_offset_nelems=16, async_op=False
@@ -1698,7 +1714,7 @@ class CollectiveErrorsTest(
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected target_offset_nelems to be 0 for remote peer P2P transfers, got 1""",
+        tpu="""put(): expected target_offset_nelems to be 0 for remote peer P2P transfers, got 1""",
     ):
       win_tpu.put(
           tpu_src, dst_rank=peer_rank, target_offset_nelems=1, async_op=False
@@ -1707,7 +1723,7 @@ class CollectiveErrorsTest(
     win_tpu.tensor_deregister()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor before calling put(), got unregistered window""",
+        tpu="""put(): expected a registered window tensor before calling put(), got unregistered window""",
     ):
       win_tpu.put(
           tpu_src, dst_rank=peer_rank, target_offset_nelems=0, async_op=False
@@ -1715,19 +1731,19 @@ class CollectiveErrorsTest(
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor before calling signal(), got unregistered window""",
+        tpu="""signal(): expected a registered window tensor before calling signal(), got unregistered window""",
     ):
       win_tpu.signal(peer_rank=peer_rank, async_op=False)
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor before calling wait_signal(), got unregistered window""",
+        tpu="""wait_signal(): expected a registered window tensor before calling wait_signal(), got unregistered window""",
     ):
       win_tpu.wait_signal(peer_rank=peer_rank, async_op=False)
 
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""expected a registered window tensor, got unregistered window""",
+        tpu="""map_remote_tensor(): expected a registered window tensor, got unregistered window""",
     ):
       win_tpu.map_remote_tensor(rank)
 
