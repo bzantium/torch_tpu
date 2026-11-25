@@ -23,18 +23,24 @@
 
 namespace torch_tpu {
 
-// Returns the Mosaic nonzero indices kernels, F32, U8, then PRED (torch.bool),
-// each 1-D to 8-D, for registration with `UnboundedDynamicKernelRegistry` in
-// that order. Each is keyed under the extentless key of the graphs it serves:
-// nonzero graphs with an input of its dtype and rank. The predicate excludes
-// only +0.0 and -0.0 (or 0 / false), matching torch.nonzero.
+// Returns the Mosaic nonzero indices kernels, each 1-D to 8-D, for
+// registration with `UnboundedDynamicKernelRegistry`: F32, U8, PRED
+// (torch.bool), S32, U32, BF16, F16, S16, U16, then S8. Each is keyed under the
+// extentless key of the graphs it serves: nonzero graphs with an input of its
+// dtype and rank. The predicate excludes only zeros and negative zeros,
+// matching torch.nonzero, except that BF16 subnormals are zero too, as in the
+// TPU computation that counts K.
 //
-// Buffer contracts (all payloads have no dynamic-metadata prefix). The input is
+// Buffer contracts (dynamic input shapes are allowed). The input is
 // the only buffer the caller supplies; `Execute` allocates the destination
 // itself as the S32[R,128]{1,0:T(1,128)} view the Mosaic kernel was compiled
 // against, donates it, and bitcasts the result back to the logical output. The
 // detour exists only because Mosaic does not support S64 memrefs; callers never
 // see it.
+//
+// Arithmetic bounds (checked by `is_compatible` for all ranks): every input
+// dimension is in [1, INT32_MAX - 1023], the leading-dimension product (for
+// rank >= 3) is at most INT32_MAX, and 1 <= K <= INT32_MAX.
 //
 // - 2-D kernel: run through `Execute` with the F32[M,N] input and the logical
 //   output shape S64[K,2], its executable returns the (row, column) coordinates
@@ -45,8 +51,6 @@ namespace torch_tpu {
 //     [R/2, R) hold zeroed high words.
 //     NB: requires K > 2 because the XLA default layout for S64[K,2] switches
 //     to {1,0:T(2,128)} when K <= 2.
-//   - Caller-checked arithmetic bounds: 1 <= M <= INT32_MAX,
-//     1 <= N <= INT32_MAX - 127, and 3 <= K <= min(M*N, INT32_MAX).
 // - 1-D kernel: run through `Execute` with the F32[N] input and the logical
 //   output shape S64[K,1], its executable returns the indices of the input's
 //   nonzero elements in increasing order.
@@ -57,8 +61,6 @@ namespace torch_tpu {
 //     zeroed high words.
 //     NB: requires K > 1 because the XLA default layout for S64[K,1] switches
 //     to {1,0:T(1,128)} when K == 1.
-//   - Caller-checked arithmetic bounds: 2 <= N <= INT32_MAX - 127 and
-//     2 <= K <= N.
 // - N-D kernels, one per rank D in [3, 8]: as the 2-D kernel, with coordinates
 //   in row-major order.
 //   - Input: F32[...,M,N]{D-1,...,0:T(8,128)}. XLA defaults to another layout
@@ -69,17 +71,25 @@ namespace torch_tpu {
 //     hold zeroed high words.
 //     NB: requires K > P because the XLA default layout for S64[K,D] switches
 //     to {1,0} when K <= P.
-//   - Caller-checked arithmetic bounds: every dimension is at most INT32_MAX,
-//     N <= INT32_MAX - 127, and P < K <= min(element count, INT32_MAX).
-// - U8 and PRED (torch.bool) kernels: as the F32 ones, with byte-packed inputs
-//   in their default layouts, which pack four rows (of 128 elements for rank
-//   one) to a word: {U8,PRED}[N]{0:T(B)(128)(4,1)} with B in {1024, 512},
-//   XLA's default being 512 if N <= 512, and
-//   {U8,PRED}[...,M,N]{D-1,...,0:T(8,128)(4,1)}. XLA defaults to another layout
-//   if that pads less, e.g. to {1,0:T(32,128)(4,1)} if M is a multiple of 32.
-//   PRED kernels reuse the U8 Mosaic kernel via a layout-preserving HLO bitcast
-//   from PRED to U8, and are gated on libtpu >= 0.0.54.dev20261125 (or in-tree
-//   builds) for unbounded dynamic HLO bitcast support.
+// - S32 and U32 kernels: as the F32 ones, with S32 or U32 inputs.
+// - 16-bit kernels (BF16, F16, S16, U16): as the F32 ones, with inputs in their
+//   default layouts, which pack two rows (of 128 elements for rank one) to a
+//   word: T[N]{0:T(B)(128)(2,1)} with B in {1024, 512, 256}, XLA's default
+//   being N rounded up to a power of two in [256, 1024], and
+//   T[...,M,N]{D-1,...,0:T(8,128)(2,1)}. XLA defaults to another layout if that
+//   pads less.
+// - 8-bit kernels (U8, PRED, S8): as the F32 ones, with
+//   inputs in their default layouts, which pack four rows (of 128 elements for
+//   rank one) to a word: T[N]{0:T(B)(128)(4,1)} with B in {1024, 512}, XLA's
+//   default being 512 if N <= 512, and T[...,M,N]{D-1,...,0:T(8,128)(4,1)}. XLA
+//   defaults to another layout if that pads less, e.g. to {1,0:T(32,128)(4,1)}
+//   if M is a multiple of 32.
+//
+// Each dtype reuses the Mosaic kernel of its element width (F32, U16 or U8)
+// via a layout-preserving HLO bitcast to that dtype, e.g. from PRED or S8 to
+// U8, and only differs in the bits that make an element nonzero. Dtypes that
+// require an unbounded dynamic HLO bitcast are gated on libtpu >=
+// 0.0.54.dev20261125 (or in-tree builds).
 std::vector<UnboundedDynamicKernelRegistration>
 GetNonzeroUnboundedDynamicKernels();
 
