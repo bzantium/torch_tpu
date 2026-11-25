@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+import copy
 import sys
 import types
 from typing import Any
@@ -358,6 +359,354 @@ class DynamicCompilerTest(seed_test_utils.RepeatableTest):
 
     fn(torch.ones((4, 8)))
     self.assertTrue(seen["ran"])
+
+  def _make_gm_with_output(self, out_val: Any) -> torch.fx.GraphModule:
+    graph = torch.fx.Graph()
+    out_node = graph.placeholder("out")
+    out_node.meta["val"] = out_val
+    graph.output((out_node,))
+    return torch.fx.GraphModule(torch.nn.Module(), graph)
+
+  @parameterized.named_parameters(
+      ("2d_aligned_below_2gib", 524280, lambda s: (s, 1024)),
+      ("1d_below_2gib", 524287 * 1024, lambda s: (s,)),
+      ("3d_below_2gib", 262136, lambda s: (2, s, 1024)),
+      ("compact_2nd_minor_1_512mib", 1048576, lambda s: (s, 1, 128)),
+      ("compact_2nd_minor_2_1gib", 1048576, lambda s: (s, 2, 128)),
+      ("tall_narrow_128mib", 4194304, lambda s: (s, 8)),
+      ("2d_transpose_avoids_2gib", 524288, lambda s: (s, 897)),
+      ("zero_dim_dynamic_tensor", 524288, lambda s: (s, 0)),
+  )
+  def test_validate_wide_dynamic_plane_bounds_allows_under_2gib(
+      self,
+      max_bound: int,
+      shape_fn: Callable[[torch.SymInt], tuple[int | torch.SymInt, ...]],
+  ):
+    # pylint: disable=protected-access
+    seen: dict[str, bool] = {}
+    wide_dtypes = (
+        torch.int64,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    )
+    narrow_dtypes = (torch.bfloat16, torch.float32, torch.int32)
+
+    def fw_compiler(graph_module, example_inputs):
+      traced = list(example_inputs)
+      sym = next(x for x in traced if isinstance(x, torch.SymInt))
+      fake_mode = torch._guards.detect_fake_mode(traced)
+      bounds = sym_bounds_manager.SymBoundsManager(
+          traced
+      ).get_fallback_symbol_bounds()
+      with fake_mode:
+        dyn_by_dtype = {
+            dtype: torch.empty(shape_fn(sym), dtype=dtype)
+            for dtype in (*wide_dtypes, *narrow_dtypes)
+        }
+        static_small = torch.empty((2, 4), dtype=torch.float32)
+
+      small_out_gm = self._make_gm_with_output(static_small)
+      guards_before = set(sym.node.shape_env.guards)
+      for dtype in wide_dtypes:
+        wide_out_gm = self._make_gm_with_output(dyn_by_dtype[dtype])
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [dyn_by_dtype[dtype]], small_out_gm, bounds
+        )
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [dyn_by_dtype[torch.float32]], wide_out_gm, bounds
+        )
+      for dtype in narrow_dtypes:
+        narrow_gm = self._make_gm_with_output(dyn_by_dtype[dtype])
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [dyn_by_dtype[dtype]], narrow_gm, bounds
+        )
+      seen["guards_unchanged"] = set(sym.node.shape_env.guards) == guards_before
+      return graph_module
+
+    @torch.compile(backend=dynamo_common.aot_autograd(fw_compiler=fw_compiler))
+    def fn(x):
+      return x + 1
+
+    x = torch.ones(4)
+    torch._dynamo.mark_dynamic(x, 0, min=2, max=max_bound)
+    fn(x)
+    self.assertTrue(seen["guards_unchanged"])
+
+  @parameterized.named_parameters(
+      ("2d_exact_2gib", 524288, lambda s: (s, 1024)),
+      ("2d_minor_tile_pads_to_2gib", 524288, lambda s: (s, 1017)),
+      ("2d_second_minor_tile_pads_to_2gib", 524287, lambda s: (s, 1024)),
+      ("1d_chunk_pads_to_2gib", 536870000, lambda s: (s,)),
+      ("compact_2nd_minor_4_2gib", 1048576, lambda s: (s, 4, 128)),
+      ("3d_second_minor_tile_pads_to_2gib", 58255, lambda s: (9, s, 1024)),
+  )
+  def test_validate_wide_dynamic_plane_bounds_rejects_at_or_over_2gib(
+      self,
+      max_bound: int,
+      shape_fn: Callable[[torch.SymInt], tuple[int | torch.SymInt, ...]],
+  ):
+    # pylint: disable=protected-access
+    seen: dict[str, bool] = {}
+    wide_dtypes = (
+        torch.int64,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    )
+    narrow_dtypes = (torch.bfloat16, torch.float32, torch.int32)
+
+    def fw_compiler(graph_module, example_inputs):
+      traced = list(example_inputs)
+      sym = next(x for x in traced if isinstance(x, torch.SymInt))
+      fake_mode = torch._guards.detect_fake_mode(traced)
+      bounds = sym_bounds_manager.SymBoundsManager(
+          traced
+      ).get_fallback_symbol_bounds()
+      with fake_mode:
+        dyn_by_dtype = {
+            dtype: torch.empty(shape_fn(sym), dtype=dtype)
+            for dtype in (*wide_dtypes, *narrow_dtypes)
+        }
+        static_small = torch.empty((2, 4), dtype=torch.float32)
+
+      small_out_gm = self._make_gm_with_output(static_small)
+      guards_before = set(sym.node.shape_env.guards)
+      for dtype in wide_dtypes:
+        wide_out_gm = self._make_gm_with_output(dyn_by_dtype[dtype])
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+            NotImplementedError,
+            r"Dynamic input tensor.*2 GiB.*dynamic=False",
+        ):
+          dynamic_compiler._validate_wide_dynamic_plane_bounds(
+              [dyn_by_dtype[dtype]], small_out_gm, bounds
+          )
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+            NotImplementedError,
+            r"Dynamic output tensor.*2 GiB.*dynamic=False",
+        ):
+          dynamic_compiler._validate_wide_dynamic_plane_bounds(
+              [dyn_by_dtype[torch.float32]], wide_out_gm, bounds
+          )
+      for dtype in narrow_dtypes:
+        narrow_gm = self._make_gm_with_output(dyn_by_dtype[dtype])
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [dyn_by_dtype[dtype]], narrow_gm, bounds
+        )
+      seen["guards_unchanged"] = set(sym.node.shape_env.guards) == guards_before
+      return graph_module
+
+    @torch.compile(backend=dynamo_common.aot_autograd(fw_compiler=fw_compiler))
+    def fn(x):
+      return x + 1
+
+    x = torch.ones(4)
+    torch._dynamo.mark_dynamic(x, 0, min=2, max=max_bound)
+    fn(x)
+    self.assertTrue(seen["guards_unchanged"])
+
+  def test_validate_wide_dynamic_plane_bounds_respects_device_and_pjrt_layouts(
+      self,
+  ):
+    # pylint: disable=protected-access
+    seen: dict[str, bool] = {}
+
+    def fw_compiler(graph_module, example_inputs):
+      traced = list(example_inputs)
+      sym = next(x for x in traced if isinstance(x, torch.SymInt))
+      fake_mode = torch._guards.detect_fake_mode(traced)
+      bounds = sym_bounds_manager.SymBoundsManager(
+          traced
+      ).get_fallback_symbol_bounds()
+      with fake_mode:
+        tall_narrow = torch.empty((sym * 8, 8), dtype=torch.int64)
+        padded_minor = torch.empty((sym, 897), dtype=torch.int64)
+        compact_3 = torch.empty((sym * 2, 3, 128), dtype=torch.int64)
+        one_d = torch.empty((sym * 1024,), dtype=torch.int64)
+        static_small = torch.empty((2, 4), dtype=torch.float32)
+
+      small_out_gm = self._make_gm_with_output(static_small)
+      guards_before = set(sym.node.shape_env.guards)
+
+      # Explicit _tpu_device_layout overrides default layout choice.
+      tall_narrow._tpu_device_layout = [0, 1]
+      dynamic_compiler._validate_wide_dynamic_plane_bounds(
+          [tall_narrow], small_out_gm, bounds
+      )
+      tall_narrow._tpu_device_layout = [1, 0]
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          NotImplementedError,
+          r"Dynamic input tensor.*\[4194304, 8\].*2147483648 bytes",
+      ):
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [tall_narrow], small_out_gm, bounds
+        )
+
+      padded_minor._tpu_device_layout = [0, 1]
+      dynamic_compiler._validate_wide_dynamic_plane_bounds(
+          [padded_minor], small_out_gm, bounds
+      )
+      padded_minor._tpu_device_layout = [1, 0]
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          NotImplementedError,
+          r"Dynamic input tensor.*\[524288, 897\].*2147483648 bytes",
+      ):
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [padded_minor], small_out_gm, bounds
+        )
+
+      # Compact 2nd-minor padding rounds 3 -> 4 sublanes under [2, 1, 0].
+      compact_3._tpu_device_layout = [2, 1, 0]
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          NotImplementedError,
+          r"Dynamic input tensor.*\[1048576, 3, 128\].*2147483648 bytes",
+      ):
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [compact_3], small_out_gm, bounds
+        )
+
+      one_d._tpu_device_layout = [0]
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          NotImplementedError,
+          r"Dynamic input tensor.*\[536870912\].*2147483648 bytes",
+      ):
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [one_d], small_out_gm, bounds
+        )
+
+      # PJRT get_default_layout PyLayout tuples (with tiles) take precedence
+      # over the CPU fallback when _tpu_device_layout is absent.
+      tall_narrow._tpu_device_layout = None
+      padded_minor._tpu_device_layout = None
+      compact_3._tpu_device_layout = None
+      one_d._tpu_device_layout = None
+      with mock.patch.object(
+          dynamic_compiler.tpu_torch_compile,
+          "get_default_layout",
+          return_value=([0, 1], [[8, 128]], 0),
+      ):
+        dynamic_compiler._validate_wide_dynamic_plane_bounds(
+            [tall_narrow], small_out_gm, bounds
+        )
+      with mock.patch.object(
+          dynamic_compiler.tpu_torch_compile,
+          "get_default_layout",
+          return_value=([1, 0], [[-1, 128]], 0),
+      ):
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+            NotImplementedError,
+            r"Dynamic input tensor.*\[524288, 897\].*2147483648 bytes",
+        ):
+          dynamic_compiler._validate_wide_dynamic_plane_bounds(
+              [padded_minor], small_out_gm, bounds
+          )
+      with mock.patch.object(
+          dynamic_compiler.tpu_torch_compile,
+          "get_default_layout",
+          return_value=([0], [[1024]], 0),
+      ):
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+            NotImplementedError,
+            r"Dynamic input tensor.*\[536870912\].*2147483648 bytes",
+        ):
+          dynamic_compiler._validate_wide_dynamic_plane_bounds(
+              [one_d], small_out_gm, bounds
+          )
+
+      seen["guards_unchanged"] = set(sym.node.shape_env.guards) == guards_before
+      return graph_module
+
+    @torch.compile(backend=dynamo_common.aot_autograd(fw_compiler=fw_compiler))
+    def fn(x):
+      return x + 1
+
+    x = torch.ones(4)
+    torch._dynamo.mark_dynamic(x, 0, min=2, max=524288)
+    fn(x)
+    self.assertTrue(seen["guards_unchanged"])
+
+  def test_wide_dynamic_plane_fence_in_dynamic_compiler_is_guard_free(self):
+    # pylint: disable=protected-access
+    seen: dict[str, Any] = {}
+
+    def clone_gm(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
+      cloned = torch.fx.GraphModule(gm, copy.deepcopy(gm.graph))
+      cloned.meta = copy.copy(gm.meta)
+      return cloned
+
+    def fw_input_check(graph_module, example_inputs):
+      traced = list(example_inputs)
+      sym = next(x for x in traced if isinstance(x, torch.SymInt))
+      fake_mode = torch._guards.detect_fake_mode(traced)
+      bucketed = sym_bounds_manager.SymBoundsManager(
+          traced
+      ).get_bucketed_symbol_bounds([], num_buckets=2, bucket_step=128)
+      merged = dynamic_compiler.SymbolBounds.merge_bounds(bucketed)
+      with fake_mode:
+        huge_static_i64 = torch.empty((524288, 1024), dtype=torch.int64)
+        small_dyn_i64 = torch.empty((sym, 8), dtype=torch.int64)
+
+      guards_before = set(sym.node.shape_env.guards)
+      # Static huge wide tensors and bucket-0 (< 2 GiB) bounds pass validation.
+      dynamic_compiler._validate_wide_dynamic_plane_bounds(
+          [huge_static_i64, small_dyn_i64], graph_module, merged
+      )
+      dynamic_compiler._validate_wide_dynamic_plane_bounds(
+          traced, graph_module, bucketed[0]
+      )
+      # DynamicCompiler checks merged_symbol_bounds BEFORE add_bound_checks.
+      dc = dynamic_compiler.DynamicCompiler(num_buckets=2)
+      dc.static_compiler = _FakeStaticCompiler()
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          NotImplementedError,
+          r"Dynamic input tensor with dtype torch\.int64.*\[524288, 1024\]"
+          r".*2147483648 bytes",
+      ):
+        dc(clone_gm(graph_module), list(traced))
+      seen["input_guards_unchanged"] = (
+          set(sym.node.shape_env.guards) == guards_before
+      )
+      return graph_module
+
+    def fw_output_check(graph_module, example_inputs):
+      traced = list(example_inputs)
+      sym = next(x for x in traced if isinstance(x, torch.SymInt))
+      guards_before = set(sym.node.shape_env.guards)
+      dc = dynamic_compiler.DynamicCompiler(num_buckets=2)
+      dc.static_compiler = _FakeStaticCompiler()
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+          NotImplementedError,
+          r"Dynamic output tensor with dtype torch\.int64.*\[524288, 1024\]"
+          r".*2147483648 bytes",
+      ):
+        dc(clone_gm(graph_module), list(traced))
+      seen["output_guards_unchanged"] = (
+          set(sym.node.shape_env.guards) == guards_before
+      )
+      return graph_module
+
+    @torch.compile(
+        backend=dynamo_common.aot_autograd(fw_compiler=fw_input_check)
+    )
+    def fn_wide_in(x):
+      return x[:2] + 1
+
+    @torch.compile(
+        backend=dynamo_common.aot_autograd(fw_compiler=fw_output_check)
+    )
+    def fn_wide_out(x):
+      return x.to(torch.int64) + 1
+
+    x_i64 = torch.zeros((4, 1024), dtype=torch.int64)
+    torch._dynamo.mark_dynamic(x_i64, 0, min=2, max=524288)
+    fn_wide_in(x_i64)
+
+    x_f32 = torch.zeros((4, 1024), dtype=torch.float32)
+    torch._dynamo.mark_dynamic(x_f32, 0, min=2, max=524288)
+    fn_wide_out(x_f32)
+
+    self.assertTrue(seen["input_guards_unchanged"])
+    self.assertTrue(seen["output_guards_unchanged"])
 
 
 if __name__ == "__main__":

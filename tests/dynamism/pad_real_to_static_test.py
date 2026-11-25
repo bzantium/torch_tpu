@@ -16,6 +16,9 @@
 
 from collections.abc import Callable
 import itertools
+import sys
+import types
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -514,6 +517,165 @@ class PadRealToStaticTest(seed_test_utils.RepeatableTest):
     mlir_text = debugs[0].stablehlo_forward_text[0]
     self.assertEqual(mlir_text.count("@PadRealToStatic"), 2)
     self.assertNotIn("tf.aliasing_output", mlir_text)
+
+  def test_narrow_dynamic_input_over_2gib_plane_bound_uses_pad_real_to_static(
+      self,
+  ):
+    def fn(t):
+      return t[:2] + 1
+
+    def make_input(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+      cpu_x = torch.arange(rows * 1024, dtype=torch.float32).reshape(rows, 1024)
+      tpu_x = cpu_x.to(self.device)
+      torch._dynamo.mark_dynamic(tpu_x, 0, min=2, max=524288)
+      return cpu_x, tpu_x
+
+    debugs = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"debug_callback": debugs.append},
+    )
+    cpu_4, tpu_4 = make_input(4)
+    cpu_6, tpu_6 = make_input(6)
+    cpu_3, tpu_3 = make_input(3)
+
+    out_4 = compiled(tpu_4)
+    out_6 = compiled(tpu_6)
+    stats_before = torch.tpu._get_cache_stats()
+    out_3 = compiled(tpu_3)
+    stats_after = torch.tpu._get_cache_stats()
+
+    self.assertEqual(
+        stats_after.num_compilations - stats_before.num_compilations, 0
+    )
+    for out_tpu, in_cpu in ((out_4, cpu_4), (out_6, cpu_6), (out_3, cpu_3)):
+      utils.assert_close(out_tpu.cpu(), fn(in_cpu), rtol=0, atol=0)
+    self.assertEqual(
+        debugs[0].stablehlo_forward_text[0].count("@PadRealToStatic"), 1
+    )
+
+  def test_wide_dynamic_input_over_2gib_plane_bound_is_rejected(self):
+    # pylint: disable=protected-access
+    def fn(t):
+      return t[:2] + 1
+
+    for fake_libtpu in (None, types.SimpleNamespace(__version__="0.0.53.1")):
+      torch._dynamo.reset()
+      tpu_x = torch.zeros((4, 1024), dtype=torch.int64, device=self.device)
+      torch._dynamo.mark_dynamic(tpu_x, 0, min=2, max=524288)
+      compiled = torch.compile(fn, backend="tpu", fullgraph=True)
+      with mock.patch.dict(sys.modules, {"libtpu": fake_libtpu}):
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+            (NotImplementedError, torch._dynamo.exc.BackendCompilerFailed),
+            r"Dynamic input tensor with dtype torch\.int64.*\[524288, 1024\]"
+            r".*2 GiB.*dynamic=False",
+        ):
+          compiled(tpu_x)
+
+  def test_wide_dynamic_output_over_2gib_plane_bound_is_rejected_without_halting_tpu(
+      self,
+  ):
+    # pylint: disable=protected-access
+    def fn_wide_out(t):
+      return t.to(torch.int64) + 1
+
+    tpu_f32 = torch.zeros((4, 1024), dtype=torch.float32, device=self.device)
+    torch._dynamo.mark_dynamic(tpu_f32, 0, min=2, max=524288)
+    compiled_wide_out = torch.compile(
+        fn_wide_out, backend="tpu", fullgraph=True
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python backend error.
+        (NotImplementedError, torch._dynamo.exc.BackendCompilerFailed),
+        r"Dynamic output tensor with dtype torch\.int64.*\[524288, 1024\]"
+        r".*2 GiB.*dynamic=False",
+    ):
+      compiled_wide_out(tpu_f32)
+
+    cpu_ok = torch.arange(5 * 8, dtype=torch.int64).reshape(5, 8)
+    tpu_ok = cpu_ok.to(self.device)
+    torch._dynamo.mark_dynamic(tpu_ok, 0, min=2, max=32)
+    compiled_ok = torch.compile(lambda z: z + 1, backend="tpu", fullgraph=True)
+    utils.assert_close(compiled_ok(tpu_ok).cpu(), cpu_ok + 1, rtol=0, atol=0)
+
+  def test_wide_compact_second_minor_dynamic_input_uses_pad_real_to_static(
+      self,
+  ):
+    def fn(t):
+      return t[:2] + 1
+
+    def make_input(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+      cpu_x = torch.arange(rows * 128, dtype=torch.int64).reshape(rows, 1, 128)
+      tpu_x = cpu_x.to(self.device)
+      torch._dynamo.mark_dynamic(tpu_x, 0, min=2, max=1048576)
+      return cpu_x, tpu_x
+
+    debugs = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"debug_callback": debugs.append},
+    )
+    cpu_4, tpu_4 = make_input(4)
+    cpu_6, tpu_6 = make_input(6)
+    cpu_3, tpu_3 = make_input(3)
+
+    out_4 = compiled(tpu_4)
+    out_6 = compiled(tpu_6)
+    stats_before = torch.tpu._get_cache_stats()
+    out_3 = compiled(tpu_3)
+    stats_after = torch.tpu._get_cache_stats()
+
+    self.assertEqual(
+        stats_after.num_compilations - stats_before.num_compilations, 0
+    )
+    for out_tpu, in_cpu in ((out_4, cpu_4), (out_6, cpu_6), (out_3, cpu_3)):
+      utils.assert_close(out_tpu.cpu(), fn(in_cpu), rtol=0, atol=0)
+    self.assertEqual(
+        debugs[0].stablehlo_forward_text[0].count("@PadRealToStatic"), 1
+    )
+
+  def test_wide_tall_narrow_dynamic_input_uses_pad_real_to_static(self):
+    def fn(t):
+      return t[:2] + 1
+
+    def make_input(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+      cpu_x = torch.arange(rows * 8, dtype=torch.int64).reshape(rows, 8)
+      tpu_x = cpu_x.to(self.device)
+      torch._dynamo.mark_dynamic(tpu_x, 0, min=2, max=4194304)
+      return cpu_x, tpu_x
+
+    debugs = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"debug_callback": debugs.append},
+    )
+    cpu_16, tpu_16 = make_input(16)
+    cpu_24, tpu_24 = make_input(24)
+    cpu_12, tpu_12 = make_input(12)
+
+    out_16 = compiled(tpu_16)
+    out_24 = compiled(tpu_24)
+    stats_before = torch.tpu._get_cache_stats()
+    out_12 = compiled(tpu_12)
+    stats_after = torch.tpu._get_cache_stats()
+
+    self.assertEqual(
+        stats_after.num_compilations - stats_before.num_compilations, 0
+    )
+    for out_tpu, in_cpu in (
+        (out_16, cpu_16),
+        (out_24, cpu_24),
+        (out_12, cpu_12),
+    ):
+      utils.assert_close(out_tpu.cpu(), fn(in_cpu), rtol=0, atol=0)
+    self.assertEqual(
+        debugs[0].stablehlo_forward_text[0].count("@PadRealToStatic"), 1
+    )
 
 
 if __name__ == "__main__":

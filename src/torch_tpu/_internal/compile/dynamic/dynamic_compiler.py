@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import copy
+import math
 from typing import Any
 
 from absl import logging
@@ -28,18 +29,23 @@ from torch.fx.passes.graph_transform_observer import GraphTransformObserver
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import dynamic_executable
+from torch_tpu._internal.compile.dynamic import output_sym_shape
 from torch_tpu._internal.compile.dynamic import sym_utils
 from torch_tpu._internal.compile.dynamic import view_ops_passes
 from torch_tpu._internal.compile.dynamic.dynamic_executable import BucketCompilationSpec
 from torch_tpu._internal.compile.dynamic.dynamic_executable import DynamicTpuCompiledExecutable
 from torch_tpu._internal.compile.dynamic.graph_transformations import apply_dynamism_transformations
 from torch_tpu._internal.compile.dynamic.graph_transformations import apply_pre_dynamism_transformations
-from torch_tpu._internal.compile.dynamic.output_sym_shape import create_output_sym_shapes
 from torch_tpu._internal.compile.dynamic.sym_bounds_manager import SymBoundsManager
 from torch_tpu._internal.compile.dynamic.symbol_bounds import SymbolBounds
 from torch_tpu._internal.utils import utils
 
 _MIN_WIDE_PAD_LIBTPU_RELEASE = (0, 0, 54)
+_PLANE_ELEMENT_BYTES = 4
+_WIDE_DYNAMIC_PLANE_LIMIT_BYTES = 1 << 31
+_SUBLANE_COUNT = 8
+_LANE_COUNT = 128
+_CHUNK_ELEMENTS = _SUBLANE_COUNT * _LANE_COUNT
 
 
 def _create_bounded_model_inputs(
@@ -108,6 +114,148 @@ def supports_wide_pad_real_to_static() -> bool:
   return (
       ver := utils.libtpu_version()
   ) is None or ver >= _MIN_WIDE_PAD_LIBTPU_RELEASE
+
+
+def _round_up(value: int, alignment: int) -> int:
+  return ((value + alignment - 1) // alignment) * alignment
+
+
+def _pad_second_minor_compact(size: int) -> int:
+  """Matches XLA Pad2ndMinorCompact for 32-bit planes."""
+  if size < _SUBLANE_COUNT:
+    return 1 << (size - 1).bit_length()
+  return _round_up(size, _SUBLANE_COUNT)
+
+
+def _extract_layout(
+    layout: Any,
+    rank: int,
+) -> tuple[tuple[int, ...], tuple[int, ...] | None] | None:
+  """Extracts `(minor_to_major, top_tile)` from a PyLayout tuple or axis list."""
+  if isinstance(layout, tuple) and layout:
+    minor_to_major = layout[0]
+    tiles = layout[1] if len(layout) >= 2 else None
+  elif isinstance(layout, list):
+    minor_to_major = layout
+    tiles = None
+  else:
+    return None
+  if (
+      not minor_to_major
+      or len(minor_to_major) != rank
+      or set(minor_to_major) != set(range(rank))
+  ):
+    return None
+  top_tile = (
+      tuple(tiles[0])
+      if tiles and len(tiles[0]) <= rank and all(d > 0 for d in tiles[0])
+      else None
+  )
+  return tuple(minor_to_major), top_tile
+
+
+def _plane_bytes_for_layout(
+    bounded_shape: Sequence[int],
+    minor_to_major: Sequence[int],
+    top_tile: Sequence[int] | None = None,
+) -> int:
+  """Returns one 32-bit plane's tiled byte size for a given layout."""
+  if top_tile is None:
+    if len(bounded_shape) == 1:
+      top_tile = (_CHUNK_ELEMENTS,)
+    else:
+      top_tile = (
+          _pad_second_minor_compact(bounded_shape[minor_to_major[1]]),
+          _LANE_COUNT,
+      )
+  physical_dims = [bounded_shape[d] for d in reversed(minor_to_major)]
+  tile_rank = len(top_tile)
+  padded_tail = math.prod(
+      _round_up(dim, tile_dim)
+      for dim, tile_dim in zip(
+          physical_dims[-tile_rank:], top_tile, strict=True
+      )
+  )
+  return (
+      math.prod(physical_dims[:-tile_rank]) * padded_tail * _PLANE_ELEMENT_BYTES
+  )
+
+
+def _min_compact_plane_bytes(bounded_shape: Sequence[int]) -> int:
+  """Matches XLA ChooseCompactLayoutForEntryComputationShape plane bytes."""
+  rank = len(bounded_shape)
+  if rank == 1:
+    return _round_up(bounded_shape[0], _CHUNK_ELEMENTS) * _PLANE_ELEMENT_BYTES
+  total_elements = math.prod(bounded_shape)
+  return min(
+      (total_elements // (bounded_shape[lane] * bounded_shape[sublane]))
+      * _pad_second_minor_compact(bounded_shape[sublane])
+      * _round_up(bounded_shape[lane], _LANE_COUNT)
+      * _PLANE_ELEMENT_BYTES
+      for lane in range(rank)
+      for sublane in range(rank)
+      if lane != sublane
+  )
+
+
+def _max_padded_plane_bytes(
+    bounded_shape: Sequence[int],
+    dtype: torch.dtype,
+    device_layout: Any = None,
+) -> int:
+  """Returns the tiled byte upper bound of one 32-bit plane on TPU."""
+  if 0 in bounded_shape:
+    return 0
+  rank = len(bounded_shape)
+  resolved = _extract_layout(device_layout, rank)
+  if resolved is None:
+    resolved = _extract_layout(
+        tpu_torch_compile.get_default_layout(dtype, list(bounded_shape)), rank
+    )
+  if resolved is not None:
+    minor_to_major, top_tile = resolved
+    return _plane_bytes_for_layout(bounded_shape, minor_to_major, top_tile)
+  return _min_compact_plane_bytes(bounded_shape)
+
+
+def _check_wide_tensor_plane_bound(
+    tensor: Any,
+    role: str,
+    symbol_bounds: SymbolBounds,
+) -> None:
+  """Raises if a 64/128-bit dynamic tensor's 32-bit plane bound hits 2 GiB."""
+  if not (
+      isinstance(tensor, torch.Tensor)
+      and sym_utils.has_dynamic_shape(tensor)
+      and tensor.dtype.itemsize in (8, 16)
+  ):
+    return
+  bounded_shape = [symbol_bounds.get_upper_bound(d) for d in tensor.shape]
+  plane_bytes = _max_padded_plane_bytes(
+      bounded_shape,
+      tensor.dtype,
+      getattr(tensor, "_tpu_device_layout", None),
+  )
+  if plane_bytes >= _WIDE_DYNAMIC_PLANE_LIMIT_BYTES:
+    raise NotImplementedError(
+        f"Dynamic {role} tensor with dtype {tensor.dtype} and padded upper"
+        f" bound shape {bounded_shape} requires {plane_bytes} bytes per 32-bit"
+        " plane, exceeding the 2 GiB signed 32-bit TPU plane offset limit."
+        " Please reduce torch._dynamo.mark_dynamic(..., max=...) below 2 GiB"
+        " per 32-bit plane or set torch.compile(..., dynamic=False, ...)."
+    )
+
+
+def _validate_wide_dynamic_plane_bounds(
+    example_inputs: Sequence[Any],
+    graph_module: torch.fx.GraphModule,
+    symbol_bounds: SymbolBounds,
+) -> None:
+  """Rejects wide dynamic inputs or outputs whose plane bound hits 2 GiB."""
+  for arg in example_inputs:
+    _check_wide_tensor_plane_bound(arg, "input", symbol_bounds)
+  for meta_val in output_sym_shape.get_output_node_meta_val(graph_module):
+    _check_wide_tensor_plane_bound(meta_val, "output", symbol_bounds)
 
 
 def _can_use_pad_real_to_static(
@@ -286,7 +434,9 @@ class DynamicCompiler(compiler.Compiler):
     # Create a SymInt bounds manager.
     sym_bounds_manager = SymBoundsManager(example_inputs)
 
-    output_sym_shapes = create_output_sym_shapes(graph_module, example_inputs)
+    output_sym_shapes = output_sym_shape.create_output_sym_shapes(
+        graph_module, example_inputs
+    )
     # Create symbol bound buckets at consecutive multiples of `self._bucket_size`
     # (adjusted for constant output offsets).
     bucketed_symbol_bounds = sym_bounds_manager.get_bucketed_symbol_bounds(
@@ -311,6 +461,10 @@ class DynamicCompiler(compiler.Compiler):
                 for i, bounds in enumerate(bucketed_symbol_bounds)
             )
         ),
+    )
+
+    _validate_wide_dynamic_plane_bounds(
+        example_inputs, graph_module, merged_symbol_bounds
     )
 
     # Add bound checks on symints. This forces dynamo to trigger a recompilation
