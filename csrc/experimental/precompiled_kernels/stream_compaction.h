@@ -28,6 +28,24 @@
 
 namespace torch_tpu {
 
+// Elements per pipelined input window of the stream-compaction kernels: the
+// capacity of their VMEM scratch, not an input limit.
+inline constexpr int64_t kCompactionWindowShift = 14;
+inline constexpr int64_t kCompactionWindow = int64_t{1}
+                                             << kCompactionWindowShift;
+
+// Constant index vectors and prefix-sum triangle shared by stream-compaction
+// kernels.
+struct CompactionVectors {
+  kiln::Tile lane;     // Iota((8, 128), 1)
+  kiln::Tile sublane;  // Iota((8, 128), 0)
+  kiln::Tile pos;      // sublane * 128 + lane
+  kiln::Tile tri;      // PrefixTriangle(), a (128, 128) bf16 matrix
+};
+
+// Builds `CompactionVectors`. Must be called inside `kiln::CreateKernel`.
+[[nodiscard]] CompactionVectors MakeCompactionVectors();
+
 // Geometry of a scratch window padded to a transfer granule and stepped in
 // 1024-element tiles.
 struct TileWindow {

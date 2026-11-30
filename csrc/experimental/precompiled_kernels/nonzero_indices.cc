@@ -78,9 +78,7 @@ using kiln::Tile;
 
 // Distance field of a position word.
 constexpr int64_t kDistanceShift = kTileShift;
-constexpr int64_t kWindow = 16384;    // Scratch capacity, not an input limit.
-constexpr int64_t kZeroRows = 512;    // Storage rows per high-word zero DMA.
-constexpr int64_t kWindowShift = 14;  // kWindow == 1 << kWindowShift
+constexpr int64_t kZeroRows = 512;  // Storage rows per high-word zero DMA.
 
 // Storage rows per 128 coordinate tuples in each word plane of the S64[K,rank]
 // output: the second-minor tile of its layout {0,1:T(P,128)}, which rounds the
@@ -143,10 +141,11 @@ constexpr int64_t TileRows(int64_t rank) {
 //
 // Input arrives by DMA eight physical rows at a time, but compaction always
 // visits logical rows in order, so the output never needs reordering. A row
-// too wide for the kWindow scratch buffer, and the single row of a rank-one
-// input, is processed one window at a time. In all cases kiln::EmitPipeline
-// prefetches the next input block while the current one is compacted, and two
-// output slots let a packed tile drain to HBM while the next stage fills.
+// too wide for the kCompactionWindow scratch buffer, and the single row of a
+// rank-one input, is processed one window at a time. In all cases
+// kiln::EmitPipeline prefetches the next input block while the current one is
+// compacted, and two output slots let a packed tile drain to HBM while the
+// next stage fills.
 //
 // The output operand is an S32 view of the int64 allocation, shaped as
 // 128-word storage rows; see the buffer contract in the header. Coordinates are
@@ -174,10 +173,7 @@ class NonzeroKernel {
   NonzeroKernel(kiln::HbmRef x, kiln::HbmRef output)
       : x_(x),
         output_(output),
-        lane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 1)),
-        sublane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 0)),
-        pos_(sublane_ * kLanes + lane_),
-        tri_(PrefixTriangle()),
+        vectors_(MakeCompactionVectors()),
         staged_(output, x.rank(), TileRows(x.rank()), output.Dim(0) >> 1),
         zeros_(kiln::AllocaVmem(kiln::i32(kZeroRows, kLanes))),
         // A rank-one input is a single row.
@@ -232,7 +228,7 @@ class NonzeroKernel {
         slice = slice / x_.Dim(axis);
       }
       kiln::If(
-          n_ > kWindow, [this] { ProcessWideRows(); },
+          n_ > kCompactionWindow, [this] { ProcessWideRows(); },
           [this] {
             const TileWindow w = MakeTileWindow(kiln::I32(0), n_);
             const Scalar row_blocks = (m_ + (kSublanes - 1)) >> kSublaneShift;
@@ -247,10 +243,12 @@ class NonzeroKernel {
     });
   }
 
-  // Above kWindow columns, scan each row window by window to preserve order.
+  // Above kCompactionWindow columns, scan each row window by window to
+  // preserve order.
   void ProcessWideRows() {
-    // Count windows so `base + kWindow` cannot overflow S32 near INT32_MAX.
-    const Scalar windows = ((n_ - 1) >> kWindowShift) + 1;
+    // Count windows so `base + kCompactionWindow` cannot overflow S32 near
+    // INT32_MAX.
+    const Scalar windows = ((n_ - 1) >> kCompactionWindowShift) + 1;
     kiln::For(m_, [this, windows](Scalar row) {
       const Scalar rb = row >> kSublaneShift;
       kiln::EmitPipeline(
@@ -268,23 +266,22 @@ class NonzeroKernel {
     });
   }
 
-  // Window `window` of a row wider than kWindow.
+  // Window `window` of a row wider than kCompactionWindow.
   TileWindow WideWindow(Scalar window) {
-    const Scalar base = window * kWindow;
-    // DMAs of a rank-one U8 input move whole T(512)(128)(4,1) tiles, four
-    // 128-element rows packed into 128 words.
-    const int64_t granule =
-        x_.rank() == 1 && x_.dtype() == kiln::u8 ? 4 * kLanes : kLanes;
-    return MakeTileWindow(base, Min(n_ - base, kWindow), granule);
+    const Scalar base = window * kCompactionWindow;
+    const int64_t granule = x_.rank() == 1 && x_.dtype() == kiln::u8
+                                ? kBytePacked1DGranule
+                                : kLanes;
+    return MakeTileWindow(base, Min(n_ - base, kCompactionWindow), granule);
   }
 
   // Input stream whose step `s` holds `region(s)` of the input, prefetched
   // while step `s - 1` is compacted, with the leading dimensions squeezed out.
   kiln::PipelineOperand InputBlocks(
       absl::AnyInvocable<kiln::BlockRegion(Scalar) const> region) {
-    kiln::BlockShape block_shape = x_.rank() == 1
-                                       ? kiln::BlockShape{kWindow}
-                                       : kiln::BlockShape{kSublanes, kWindow};
+    kiln::BlockShape block_shape =
+        x_.rank() == 1 ? kiln::BlockShape{kCompactionWindow}
+                       : kiln::BlockShape{kSublanes, kCompactionWindow};
     block_shape.insert(block_shape.begin(), lead_.size(), kiln::squeezed);
     return {.hbm = x_, .block_shape = block_shape, .region = std::move(region)};
   }
@@ -327,10 +324,11 @@ class NonzeroKernel {
     const Scalar col0 = w.base + offset;
     const Tile flags = NonzeroFlags(values.Bitcast(kiln::i32), shift,
                                     is_u8 ? 8 : 31, row, col0);
-    const auto [distance, total] = ComputePrefixRanks(flags, sublane_, tri_);
-    const Tile positions =
-        CompactTile(Select(flags == 1, pos_ | (distance << kDistanceShift), 0),
-                    kDistanceShift, lane_, sublane_);
+    const auto [distance, total] =
+        ComputePrefixRanks(flags, vectors_.sublane, vectors_.tri);
+    const Tile positions = CompactTile(
+        Select(flags == 1, vectors_.pos | (distance << kDistanceShift), 0),
+        kDistanceShift, vectors_.lane, vectors_.sublane);
     return {positions, total, row, col0};
   }
 
@@ -356,9 +354,10 @@ class NonzeroKernel {
   Tile NonzeroFlags(Tile words, Scalar shift, int64_t bits, Scalar row,
                     Scalar col0) {
     const Tile nonzero = ((words >> shift) & ((int64_t{1} << bits) - 1)) > 0;
-    // Subtract `col0` rather than adding it to `pos_` to avoid S32 overflow.
-    const Tile in_bounds = pos_ < Select(row < m_, n_ - col0, 0);
-    return Select(nonzero & in_bounds, pos_.Full(1), 0);
+    // Subtract `col0` rather than adding it to `vectors_.pos` to avoid S32
+    // overflow.
+    const Tile in_bounds = vectors_.pos < Select(row < m_, n_ - col0, 0);
+    return Select(nonzero & in_bounds, vectors_.pos.Full(1), 0);
   }
 
   // Stage up to 1024 coordinates: leading indices, row (above rank one), then
@@ -372,12 +371,12 @@ class NonzeroKernel {
                    scalar_prefix);
   }
 
-  kiln::HbmRef x_;                   // F32 or U8 input of rank 1 to 8
-  kiln::HbmRef output_;              // S32 view of native S64 storage
-  Tile lane_, sublane_, pos_, tri_;  // Constant vectors
-  StagedOutput staged_;              // Double-buffered HBM output writer
-  kiln::VmemRef zeros_;              // Zero source for ZeroHighWords
-  Scalar m_, n_;                     // Runtime extents of an [M,N] slice
+  kiln::HbmRef x_;             // F32 or U8 input of rank 1 to 8
+  kiln::HbmRef output_;        // S32 view of native S64 storage
+  CompactionVectors vectors_;  // Constant vectors
+  StagedOutput staged_;        // Double-buffered HBM output writer
+  kiln::VmemRef zeros_;        // Zero source for ZeroHighWords
+  Scalar m_, n_;               // Runtime extents of an [M,N] slice
   // Leading indices of the [M,N] slice being emitted.
   std::vector<Scalar> lead_;
 };

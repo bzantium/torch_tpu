@@ -56,6 +56,13 @@ kiln::Tile PrefixTriangle() {
   return Select(i <= j, one, 0.0);
 }
 
+CompactionVectors MakeCompactionVectors() {
+  const kiln::Tile lane = kiln::Iota(kiln::i32(kSublanes, kLanes), 1);
+  const kiln::Tile sublane = kiln::Iota(kiln::i32(kSublanes, kLanes), 0);
+  const kiln::Tile pos = sublane * kLanes + lane;
+  return {lane, sublane, pos, PrefixTriangle()};
+}
+
 CompactionRanks ComputePrefixRanks(const kiln::Tile live_flags,
                                    const kiln::Tile sublane,
                                    const kiln::Tile tri) {

@@ -26,7 +26,6 @@
 #include "absl/types/span.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
-#include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
@@ -39,7 +38,6 @@
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/shape.h"
-#include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
@@ -57,10 +55,6 @@ enum class UniqueKernelId : int {
   kInputMinorTile128 = 4,
 };
 
-// Input elements per pipelined window: 64 KiB, double-buffered in VMEM.
-constexpr int64_t kWindow = 16 * kTile;
-constexpr int64_t kWindowShift = 14;  // kWindow == 1 << kWindowShift
-
 // Keeps `base + n_pad` and the tile-padded physical element count
 // `ceil(N / 1024) * 1024` within int32 arithmetic.
 constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
@@ -68,20 +62,17 @@ constexpr int64_t kMaxSupportedN = std::numeric_limits<int32_t>::max() - 1024;
 // Writes the unique values of the sorted int32 input `x` to `out`, an
 // S32[R,128] view of the output.
 //
-// The input is streamed in 16384-element windows of 1024-element tiles. In
-// each tile, the elements that differ from their predecessor are moved to the
-// front, and appended to a two-tile staging buffer. Each full tile of unique
-// values is copied to `out` asynchronously; the last partial tile is copied at
-// the end.
+// The input is streamed in `kCompactionWindow`-element windows of 1024-element
+// tiles. In each tile, the elements that differ from their predecessor are
+// moved to the front, and appended to a two-tile staging buffer. Each full tile
+// of unique values is copied to `out` asynchronously; the last partial tile is
+// copied at the end.
 class UniqueValuesKernel {
  public:
   UniqueValuesKernel(kiln::HbmRef x, kiln::HbmRef out)
       : x_(x),
         prev_key_(kiln::AllocaSmem(kiln::i32())),
-        lane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 1)),
-        sublane_(kiln::Iota(kiln::i32(kSublanes, kLanes), 0)),
-        pos_(sublane_ * kLanes + lane_),
-        tri_(PrefixTriangle()),
+        vectors_(MakeCompactionVectors()),
         staged_(out, /*planes=*/1, /*tile_rows=*/1, out.Dim(0)),
         n_(x.Dim(0)) {}
 
@@ -93,10 +84,10 @@ class UniqueValuesKernel {
 
  private:
   void ProcessInput() {
-    const Scalar windows = ((n_ - 1) >> kWindowShift) + 1;
+    const Scalar windows = ((n_ - 1) >> kCompactionWindowShift) + 1;
     kiln::PipelineOperand in_op = {
         .hbm = x_,
-        .block_shape = {kWindow},
+        .block_shape = {kCompactionWindow},
         .region =
             [this](Scalar window) {
               const TileWindow w = WideWindow(window);
@@ -115,8 +106,8 @@ class UniqueValuesKernel {
   }
 
   TileWindow WideWindow(const Scalar window) {
-    const Scalar base = window * kWindow;
-    return MakeTileWindow(base, Min(n_ - base, kWindow));
+    const Scalar base = window * kCompactionWindow;
+    return MakeTileWindow(base, Min(n_ - base, kCompactionWindow));
   }
 
   void ProcessTile(const TileWindow& w, const kiln::VmemRef block,
@@ -127,11 +118,12 @@ class UniqueValuesKernel {
     const Scalar col0 = w.base + offset;
     const Tile flags = StartFlags(values, col0);
     kiln::Store(prev_key_, values.Extract({kSublanes - 1, kLanes - 1}));
-    const CompactionRanks ranks = ComputePrefixRanks(flags, sublane_, tri_);
+    const CompactionRanks ranks =
+        ComputePrefixRanks(flags, vectors_.sublane, vectors_.tri);
     kiln::If(ranks.total > 0, [this, &ranks, &values] {
       Tile compacted = values;
-      CompactTile(ranks.distance, /*distance_shift=*/0, lane_, sublane_,
-                  {&compacted});
+      CompactTile(ranks.distance, /*distance_shift=*/0, vectors_.lane,
+                  vectors_.sublane, {&compacted});
       staged_.Append({compacted}, ranks.total);
     });
   }
@@ -141,18 +133,18 @@ class UniqueValuesKernel {
   // lane, sublane and tile boundaries.
   Tile StartFlags(const Tile values, const Scalar col0) {
     const Tile right_lanes = values.Rotate(1, 1);
-    const Tile prev_sublane_wrap =
-        Select(sublane_ > 0, right_lanes.Rotate(1, 0), kiln::Load(prev_key_));
-    const Tile prev = Select(lane_ > 0, right_lanes, prev_sublane_wrap);
-    const Tile is_global_zero = (pos_ == 0) & (col0 == 0);
-    const Tile in_bounds = pos_ < (n_ - col0);
+    const Tile prev_sublane_wrap = Select(
+        vectors_.sublane > 0, right_lanes.Rotate(1, 0), kiln::Load(prev_key_));
+    const Tile prev = Select(vectors_.lane > 0, right_lanes, prev_sublane_wrap);
+    const Tile is_global_zero = (vectors_.pos == 0) & (col0 == 0);
+    const Tile in_bounds = vectors_.pos < (n_ - col0);
     const Tile is_start = (values != prev) | is_global_zero;
-    return Select(is_start & in_bounds, pos_.Full(1), 0);
+    return Select(is_start & in_bounds, vectors_.pos.Full(1), 0);
   }
 
   kiln::HbmRef x_;
   kiln::SmemRef prev_key_;  // Last element of the previous tile.
-  Tile lane_, sublane_, pos_, tri_;
+  CompactionVectors vectors_;
   StagedOutput staged_;
   const Scalar n_;
 };
@@ -176,33 +168,6 @@ std::vector<xla::Shape> UniqueValuesParameters() {
       MakeUnboundedShape(xla::S32, /*rank=*/1, {xla::Tile({kInputTileMinor})});
   return {input, MakeS32RowViewShape(), MakeRuntimeDimsShape(1),
           MakeRuntimeDimsShape(2)};
-}
-
-// Maps the logical S32[U] output onto the S32[R,128] view the kernel was
-// compiled against; see the buffer contract in the header.
-absl::StatusOr<xla::Shape> DestinationPhysicalShape(const Shape& logical,
-                                                    const xla::Layout& layout) {
-  const int64_t u = logical.dimensions()[0];
-  const int64_t tile_minor = Default1DTileMinor(u);
-  const int64_t rows =
-      ((u + tile_minor - 1) / tile_minor) * (tile_minor / kLanes);
-  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {rows, kLanes});
-  *shape.mutable_layout() = layout;
-  return shape;
-}
-
-// Bitcasts the kernel's only result, the S32[R,128] view, back to the logical
-// S32[U] output with XLA's default layout.
-absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
-BitcastToLogicalValues(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
-                       const absl::Span<const Shape> logical_output_shapes) {
-  const Dimensions& dims = logical_output_shapes[0].dimensions();
-  const xla::Layout layout = Default1DLayout(Default1DTileMinor(dims[0]));
-  TT_ASSIGN_OR_RETURN(
-      results[0],
-      WrapXlaError(results[0]->Bitcast(xla::S32, dims, &layout),
-                   /*context=*/"failed to bitcast the unique values"));
-  return results;
 }
 
 template <int64_t kInputTileMinor>
@@ -238,8 +203,8 @@ UnboundedDynamicExecutionMetadata MakeUniqueValuesMetadata() {
   // output: `Execute` allocates it directly in the S32[R,128] view the kernel
   // was compiled against.
   return MakeUnaryDonatedOutputMetadata(
-      UniqueValuesParameters<kInputTileMinor>(), DestinationPhysicalShape,
-      BitcastToLogicalValues,
+      UniqueValuesParameters<kInputTileMinor>(), Vector32RowViewShape,
+      BitcastToLogical1D<xla::S32>,
       [](absl::Span<const Shape> input_shapes,
          absl::Span<const Shape> output_shapes) {
         return IsCompatible(kInputTileMinor, input_shapes, output_shapes);

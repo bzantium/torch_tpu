@@ -176,7 +176,6 @@ torch_tpu_cc_library(
         ":stream_compaction",
         "//csrc/common:compilation",
         "//csrc/common:compilation_spec",
-        "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
         "//csrc/common:shape",
         "//csrc/common:unbounded_dynamic_kernel_registry",
@@ -221,8 +220,12 @@ torch_tpu_cc_test(
         ":kernel_utils",
         "//csrc/common:cache_key",
         "//csrc/common:oss_test_main",
+        "//csrc/common:shape",
+        "//csrc/common:status_test_utils",
         "//csrc/ops:op_names",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
     ],
 )
 

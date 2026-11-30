@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -55,6 +56,10 @@ inline constexpr int64_t kTileShift = kSublaneShift + kLaneShift;
 CompilationCacheKey MakeUnboundedDynamicKernelCacheKey(ExtentlessKey key,
                                                        int id_key);
 
+// Elements per DMA granule of a rank-one byte-packed (U8 or PRED) array: DMAs
+// move whole (128)(4,1) subtiles, four 128-element rows packed into 128 words.
+inline constexpr int64_t kBytePacked1DGranule = 4 * kLanes;
+
 // Compiles a Mosaic kernel, wrapped by `BuildMosaicCustomCall` with the other
 // arguments, for exactly the given input and output shapes and layouts: only
 // the backend runs, so no HLO pass changes them.
@@ -79,6 +84,31 @@ xla::Shape MakeUnboundedShape(xla::PrimitiveType type, int64_t rank,
 // Returns the S32[?,?]{1,0:T(1,128)} row-view shape used by kernels that write
 // 128-element storage rows into a donated output.
 [[nodiscard]] xla::Shape MakeS32RowViewShape();
+
+// Maps a logical rank-one 32-bit shape [K] with XLA's default layout
+// {0:T(Bk)}, Bk = Default1DTileMinor(K), onto the S32[R,128] row view with
+// `layout` that occupies the same 4 * ceil(K/Bk) * Bk bytes:
+// R = ceil(K/Bk) * Bk / 128. Matches
+// `UnboundedDynamicExecutionMetadata::PhysicalOutputShapeFunc`.
+absl::StatusOr<xla::Shape> Vector32RowViewShape(const Shape& logical,
+                                                const xla::Layout& layout);
+
+// Bitcasts `results[0]`, the S32[R,128] row view of a rank-one output, back to
+// the logical `type`[K]{0:T(Default1DTileMinor(K))}, K from
+// `logical_output_shapes[0]`.
+absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
+BitcastToLogical1D(xla::PrimitiveType type,
+                   std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
+                   absl::Span<const Shape> logical_output_shapes);
+
+// `BitcastToLogical1D` for `kType`, as an
+// `UnboundedDynamicExecutionMetadata::OutputTransform`.
+template <xla::PrimitiveType kType>
+absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
+BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
+                   absl::Span<const Shape> logical_output_shapes) {
+  return BitcastToLogical1D(kType, std::move(results), logical_output_shapes);
+}
 
 // Returns the static S32[rank]{0:T(128)} shape for a disjoint runtime dimension
 // metadata parameter.

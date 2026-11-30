@@ -114,6 +114,29 @@ xla::Shape MakeS32RowViewShape() {
   return MakeUnboundedShape(xla::S32, /*rank=*/2, {xla::Tile({1, kLanes})});
 }
 
+absl::StatusOr<xla::Shape> Vector32RowViewShape(const Shape& logical,
+                                                const xla::Layout& layout) {
+  const int64_t k = logical.dimensions()[0];
+  const int64_t tile = Default1DTileMinor(k);
+  const int64_t rows = ((k + tile - 1) / tile) * (tile / kLanes);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {rows, kLanes});
+  *shape.mutable_layout() = layout;
+  return shape;
+}
+
+absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
+BitcastToLogical1D(const xla::PrimitiveType type,
+                   std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
+                   const absl::Span<const Shape> logical_output_shapes) {
+  const int64_t k = logical_output_shapes[0].dimensions()[0];
+  const xla::Layout layout = Default1DLayout(Default1DTileMinor(k));
+  TT_ASSIGN_OR_RETURN(results[0],
+                      WrapXlaError(results[0]->Bitcast(type, {k}, &layout),
+                                   /*context=*/"failed to bitcast the kernel "
+                                               "result to its logical type"));
+  return results;
+}
+
 xla::Shape MakeRuntimeDimsShape(const int64_t rank) {
   xla::Shape dims = xla::ShapeUtil::MakeShape(xla::S32, {rank});
   *dims.mutable_layout() = Default1DLayout(kLanes);
