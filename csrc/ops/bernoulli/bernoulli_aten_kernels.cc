@@ -16,6 +16,7 @@
 
 #include "csrc/ops/bernoulli/bernoulli_aten_kernels.h"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -124,6 +125,13 @@ NAryMlirOpBuilder<3, 1> GetBernoulliTensorFunctional(
   };
 }
 
+absl::StatusOr<RngUsage> GetBernoulliRngUsage(
+    const int64_t num_elements, const mlir::ElementType uniform_elem_type) {
+  TT_ASSIGN_OR_RETURN(const int64_t bit_width,
+                      UniformRngBitWidth(uniform_elem_type));
+  return RngUsage{.num_elements = num_elements, .bit_width = bit_width};
+}
+
 // Samples a new tensor with the shape and bounded dynamic dimensions of `self`
 // by dispatching `builder` on the RNG state and `self`.
 //
@@ -132,9 +140,11 @@ NAryMlirOpBuilder<3, 1> GetBernoulliTensorFunctional(
 // keeps the bounded dynamic dimensions of `self` on the result.
 absl::StatusOr<at::Tensor> SampleBernoulliLike(
     const at::Tensor& self, std::optional<at::Generator> generator,
-    mlir::ElementType output_dtype, NAryMlirOpBuilder<2, 1> builder,
-    OpParamCacheKeys param_keys) {
+    mlir::ElementType output_dtype, mlir::ElementType uniform_elem_type,
+    NAryMlirOpBuilder<2, 1> builder, OpParamCacheKeys param_keys) {
   const auto dims = CopyIntVector(self.sizes());
+  TT_ASSIGN_OR_RETURN(const RngUsage usage,
+                      GetBernoulliRngUsage(self.numel(), uniform_elem_type));
   TT_ASSIGN_OR_RETURN(
       DeviceBufferRef output_buf,
       DispatchRngOpAndReturnBuffer(
@@ -150,7 +160,8 @@ absl::StatusOr<at::Tensor> SampleBernoulliLike(
                      .out_dims = dims,
                      .op_param_cache_keys = std::move(param_keys)})));
             return std::vector<DeviceBufferRef>{std::move(buf)};
-          }));
+          },
+          usage));
   return MakeTensor(std::move(output_buf));
 }
 
@@ -175,7 +186,7 @@ at::Tensor AtenBernoulli(const at::Tensor& self,
                        ConvertTo<mlir::ElementType>(self.scalar_type()));
     TT_ASSIGN_OR_THROW(
         at::Tensor result,
-        SampleBernoulliLike(self, generator, output_dtype,
+        SampleBernoulliLike(self, generator, output_dtype, output_dtype,
                             GetBernoulliOutFunctional(output_dtype),
                             std::move(param_keys)));
     return result;
@@ -198,8 +209,12 @@ at::Tensor& AtenBernoulliOut(const at::Tensor& self,
         << "expected the output dtype not to be complex, got "
         << ToString(out.scalar_type());
 
+    TT_ASSIGN_OR_THROW(const mlir::ElementType self_dtype,
+                       ConvertTo<mlir::ElementType>(self.scalar_type()));
     TT_ASSIGN_OR_THROW(mlir::ElementType output_dtype,
                        ConvertTo<mlir::ElementType>(out.scalar_type()));
+    TT_ASSIGN_OR_THROW(const RngUsage usage,
+                       GetBernoulliRngUsage(self.numel(), self_dtype));
     const auto dims = CopyIntVector(self.sizes());
 
     TT_THROW_IF_ERROR(DispatchRngOpOut(
@@ -212,7 +227,8 @@ at::Tensor& AtenBernoulliOut(const at::Tensor& self,
               {.out_dtype = output_dtype,
                .out_dims = dims,
                .op_param_cache_keys = std::move(param_keys)});
-        }));
+        },
+        usage));
     return out;
   });
 }
@@ -232,9 +248,11 @@ at::Tensor AtenBernoulliP(const at::Tensor& self, double p,
 
     TT_ASSIGN_OR_THROW(mlir::ElementType output_dtype,
                        ConvertTo<mlir::ElementType>(self.scalar_type()));
+    const mlir::ElementType uniform_elem_type =
+        mlir::IsFloat(output_dtype) ? output_dtype : mlir::ElementType::F32;
     TT_ASSIGN_OR_THROW(
         at::Tensor result,
-        SampleBernoulliLike(self, generator, output_dtype,
+        SampleBernoulliLike(self, generator, output_dtype, uniform_elem_type,
                             GetBernoulliFloatFunctional(output_dtype, p),
                             std::move(param_keys)));
     return result;
@@ -254,6 +272,10 @@ at::Tensor& AtenBernoulli_Float(at::Tensor& self, double p,
 
     TT_ASSIGN_OR_THROW(mlir::ElementType output_dtype,
                        ConvertTo<mlir::ElementType>(self.scalar_type()));
+    const mlir::ElementType uniform_elem_type =
+        mlir::IsFloat(output_dtype) ? output_dtype : mlir::ElementType::F32;
+    TT_ASSIGN_OR_THROW(const RngUsage usage,
+                       GetBernoulliRngUsage(self.numel(), uniform_elem_type));
     const auto dims = CopyIntVector(self.sizes());
 
     TT_THROW_IF_ERROR(DispatchRngOpOut(
@@ -266,7 +288,8 @@ at::Tensor& AtenBernoulli_Float(at::Tensor& self, double p,
               {.out_dtype = output_dtype,
                .out_dims = dims,
                .op_param_cache_keys = std::move(param_keys)});
-        }));
+        },
+        usage));
     return self;
   });
 }
@@ -287,8 +310,12 @@ at::Tensor& AtenBernoulli_Tensor(at::Tensor& self, const at::Tensor& p,
         << "expected p to be broadcastable to self shape, got "
         << ToString(p.sizes()) << " vs " << ToString(self.sizes());
 
+    TT_ASSIGN_OR_THROW(const mlir::ElementType p_dtype,
+                       ConvertTo<mlir::ElementType>(p.scalar_type()));
     TT_ASSIGN_OR_THROW(mlir::ElementType output_dtype,
                        ConvertTo<mlir::ElementType>(self.scalar_type()));
+    TT_ASSIGN_OR_THROW(const RngUsage usage,
+                       GetBernoulliRngUsage(self.numel(), p_dtype));
     const auto dims = CopyIntVector(self.sizes());
 
     TT_THROW_IF_ERROR(DispatchRngOpOut(
@@ -301,7 +328,8 @@ at::Tensor& AtenBernoulli_Tensor(at::Tensor& self, const at::Tensor& p,
               {.out_dtype = output_dtype,
                .out_dims = dims,
                .op_param_cache_keys = std::move(param_keys)});
-        }));
+        },
+        usage));
     return self;
   });
 }

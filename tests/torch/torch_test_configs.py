@@ -298,12 +298,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_embedding_scalar_weight_error",
         ],
     },
-    "nn/test_init": {
-        "TestNNInitDevice": [
-            "test_trunc_normal_narrow_interval",
-            "test_trunc_normal_unique_values",
-        ],
-    },
     "nn/test_multihead_attention": {
         "TestMultiheadAttentionNNDeviceType": [
             "test_fast_path_check_with_mask_does_not_break_in_compile",
@@ -873,7 +867,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_diff": {"dtypes": [torch.complex128]},
             "test_diff_noncontig": {"dtypes": [torch.complex128]},
             "test_dim_function_empty": "*",
-            "test_exponential_no_zero": "*",
             "test_fill_barebones_unsigned": {"dtypes": [torch.uint64]},
             "test_gather_backward_deterministic_path": "*",
             "test_geometric": "*",
@@ -918,8 +911,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_nondeterministic_alert_interpolate_trilinear": "*",
             "test_nondeterministic_alert_put": "*",
             "test_normal_shape": "*",
-            "test_normal_small_std_kstest": {"dtypes": [torch.bfloat16]},
-            "test_normal_tail_reach": "*",
             "test_params_invalidated_with_grads_invalidated_and_graph_partition": (
                 "*"
             ),
@@ -950,7 +941,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_tensor_storage_type": "*",
             "test_ternary_op_mem_overlap": "*",
             "test_to_with_tensor": "*",
-            "test_uniform_unique_values": "*",
             "test_where_scalar_handcrafted_values": "*",
             "test_zero_dtypes_without_fill_kernel": "*",
         },
